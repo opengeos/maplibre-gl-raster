@@ -300,6 +300,90 @@ describe('CogTilerEngine mosaic layers', () => {
     expect(fake.opened).toEqual(['a.tif']);
   });
 
+  describe('asset sources and the layers that read them', () => {
+    const WORLD: MosaicAsset['bbox'] = [-180, -85, 180, 85];
+
+    async function startEngine(tiles: Record<string, Uint8Array | null>) {
+      const addProtocol = vi.spyOn(maplibregl, 'addProtocol');
+      const { map, sources } = makeFakeMap();
+      const fake = makeMosaicModule(tiles);
+      const engine = new CogTilerEngine(map, {
+        loadModule: async () => fake.module,
+        onBounds: vi.fn(),
+        onError: vi.fn(),
+      });
+      const show = async (...layers: CogEngineLayer[]) => {
+        engine.sync(layers);
+        await vi.waitFor(() => expect(sources.size).toBe(layers.length));
+      };
+      const tile = (layerId: string) => renderTile(addProtocol, layerId, 0, 0, 0);
+      return { engine, fake, show, tile };
+    }
+
+    it('opens an asset again when its layer was removed and comes back', async () => {
+      // An app may close its source when the layer goes (#79): a cached one would
+      // draw nothing from then on.
+      const { fake, show, tile } = await startEngine({ 'a.tif': tileRGBA(10, 255) });
+      const layer = mosaicLayer({ assets: [asset('a.tif', WORLD)] });
+
+      await show(layer);
+      await tile('m');
+      await show();
+      await show(layer);
+      await tile('m');
+
+      expect(fake.opened).toEqual(['a.tif', 'a.tif']);
+    });
+
+    it('keeps an asset that another layer still reads', async () => {
+      const { fake, show, tile } = await startEngine({ 'a.tif': tileRGBA(10, 255) });
+      const one = mosaicLayer({ id: 'one', assets: [asset('a.tif', WORLD)] });
+      const two = mosaicLayer({ id: 'two', assets: [asset('a.tif', WORLD)] });
+
+      await show(one, two);
+      await tile('one');
+      await show(two);
+      await tile('two');
+
+      expect(fake.opened).toEqual(['a.tif']);
+    });
+
+    it('opens nothing more for a layer removed while its tile renders', async () => {
+      const { engine, fake, show, tile } = await startEngine({
+        'a.tif': halfTileRGBA(10),
+        'b.tif': tileRGBA(20, 255),
+      });
+      const layer = mosaicLayer({ assets: [asset('a.tif', WORLD), asset('b.tif', WORLD)] });
+
+      await show(layer);
+      const rendering = tile('m');
+      engine.sync([]);
+      await rendering;
+
+      expect(fake.opened).toEqual(['a.tif']);
+    });
+
+    it('leaves the new source in place when an older open of the same asset fails', async () => {
+      const { fake, show, tile } = await startEngine({ 'a.tif': tileRGBA(10, 255) });
+      const layer = mosaicLayer({ assets: [asset('a.tif', WORLD)] });
+      let failFirst: (error: Error) => void = () => {};
+      fake.openCog.mockImplementationOnce(
+        () => new Promise((_, reject) => (failFirst = reject)),
+      );
+
+      await show(layer);
+      const stuck = tile('m');
+      await show();
+      await show(layer);
+      await tile('m');
+      failFirst(new Error('gone'));
+      await stuck;
+      await tile('m');
+
+      expect(fake.opened).toEqual(['a.tif']);
+    });
+  });
+
   it('applies a mosaic minzoom to the raster source', async () => {
     // A large mosaic hides below this zoom so a world view never composites
     // every asset at once.
