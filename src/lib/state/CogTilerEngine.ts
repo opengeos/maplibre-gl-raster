@@ -314,9 +314,12 @@ export class CogTilerEngine {
       render: RenderOptions;
     }
   >();
-  /** Opened mosaic assets by COG URL, shared across layers and tiles. A failed
-   * open resolves null and is evicted so a later tile can retry. */
+  /** Opened mosaic assets by COG URL, shared across layers and tiles, for as long
+   * as a synced layer reads them. A failed open resolves null and is evicted so a
+   * later tile can retry. */
   private _assetSources = new Map<string, Promise<CogSource | null>>();
+  /** URLs of the assets the synced layers read. */
+  private _assetUrls = new Set<string>();
   /** Last applied render key per layer, to know when to bust the tile cache. */
   private _applied = new Map<string, string>();
   /** Monotonic tile-URL version per layer, bumped to refetch on settings edits. */
@@ -356,7 +359,19 @@ export class CogTilerEngine {
    * reordering, and removing native MapLibre raster layers to match. */
   sync(layers: CogEngineLayer[]): void {
     this._layers = layers;
+    this._releaseAssets();
     this._apply();
+  }
+
+  /** Drops the opened mosaic assets no synced layer reads any more, so a layer
+   * that comes back opens them again. */
+  private _releaseAssets(): void {
+    this._assetUrls = new Set(
+      this._layers.flatMap((layer) => layer.assets?.map((a) => a.url) ?? []),
+    );
+    for (const url of this._assetSources.keys()) {
+      if (!this._assetUrls.has(url)) this._assetSources.delete(url);
+    }
   }
 
   /** Removes all MapLibre raster layers/sources this engine added, keeping the
@@ -624,19 +639,23 @@ export class CogTilerEngine {
   }
 
   /** Opens (or reuses) a mosaic asset's COG. Resolves null on failure and drops
-   * the cache entry so a later tile can retry a transient error. */
+   * the cache entry so a later tile can retry a transient error. Also null for a
+   * tile still rendering for a layer that is gone, which would open it for good. */
   private _openAsset(
     url: string,
     mod: CogTilerModule,
   ): Promise<CogSource | null> {
-    let opened = this._assetSources.get(url);
-    if (!opened) {
-      opened = mod.openCog(url).catch(() => {
+    const cached = this._assetSources.get(url);
+    if (cached) return cached;
+    if (!this._assetUrls.has(url)) return Promise.resolve(null);
+    const opened: Promise<CogSource | null> = mod.openCog(url).catch(() => {
+      // A layer removed and added again may have opened the asset anew meanwhile.
+      if (this._assetSources.get(url) === opened) {
         this._assetSources.delete(url);
-        return null;
-      });
-      this._assetSources.set(url, opened);
-    }
+      }
+      return null;
+    });
+    this._assetSources.set(url, opened);
     return opened;
   }
 
