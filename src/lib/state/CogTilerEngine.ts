@@ -51,6 +51,26 @@ function styleAcceptsLayers(map: MapLibreMap, eventType?: string): boolean {
 /** The lazily-imported `cog-tiler-wasm` module surface the engine relies on. */
 export type CogTilerModule = typeof import("cog-tiler-wasm");
 
+/**
+ * Adapts a layer's render options to the source about to draw them.
+ *
+ * With nodata off (NaN), cog-tiler falls back to the GDAL convention that index
+ * 0 of a paletted COG is background, and hides it. A nodata value that no sample
+ * can equal turns that fallback off, so every index draws: the palette path
+ * skips non-finite samples before it compares against nodata.
+ *
+ * Decided per source because a mosaic renders all its assets with one set of
+ * options, and only the paletted ones need this.
+ */
+function renderOptionsForSource(
+  source: CogSource,
+  render: RenderOptions,
+): RenderOptions {
+  return source.hasPalette && Number.isNaN(render.nodata)
+    ? { ...render, nodata: -Infinity }
+    : render;
+}
+
 /** A layer the engine should render, projected from a managed RasterLayer. */
 export interface CogEngineLayer {
   id: string;
@@ -564,7 +584,12 @@ export class CogTilerEngine {
         );
       }
       if (!entry.source) return EMPTY_TILE;
-      return await entry.source.renderTilePNG(z, x, y, entry.render);
+      return await entry.source.renderTilePNG(
+        z,
+        x,
+        y,
+        renderOptionsForSource(entry.source, entry.render),
+      );
     } catch {
       // A failed tile renders blank rather than breaking the whole map.
       return EMPTY_TILE;
@@ -620,7 +645,12 @@ export class CogTilerEngine {
           const source = await this._openAsset(asset.url, mod);
           if (!source || this._destroyed) return null;
           try {
-            return await source.renderTileRGBA(z, x, y, render);
+            return await source.renderTileRGBA(
+              z,
+              x,
+              y,
+              renderOptionsForSource(source, render),
+            );
           } catch {
             // One unreadable asset must not blank the whole tile.
             return null;
@@ -840,6 +870,7 @@ export class CogTilerEngine {
     // nodata (omit). 'off' passes NaN: cog-tiler takes any non-null `nodata`
     // over the file's own, and treats NaN as "no nodata value", so every pixel
     // renders. Omitting it instead would leave the declared value masking.
+    // Paletted sources need more than that; see renderOptionsForSource.
     if (typeof s.nodata === "number") opts.nodata = s.nodata;
     else if (s.nodata === "off") opts.nodata = Number.NaN;
     return opts;
